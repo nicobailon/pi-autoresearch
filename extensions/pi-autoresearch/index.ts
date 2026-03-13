@@ -17,7 +17,7 @@ import type {
   ExtensionContext,
   Theme,
 } from "@mariozechner/pi-coding-agent";
-import { truncateTail } from "@mariozechner/pi-coding-agent";
+import { truncateTail, compact } from "@mariozechner/pi-coding-agent";
 import { StringEnum } from "@mariozechner/pi-ai";
 import { Text, truncateToWidth, matchesKey, visibleWidth } from "@mariozechner/pi-tui";
 import { Type } from "@sinclair/typebox";
@@ -152,6 +152,9 @@ const LogParams = Type.Object({
 // Helpers
 // ---------------------------------------------------------------------------
 
+const EXPERIMENT_CONTEXT_MARKER = "## Active Autoresearch Session";
+const EXPERIMENT_CONTEXT_REGEX = /^## Active Autoresearch Session$/m;
+
 /** Format a number with comma-separated thousands: 15586 → "15,586" */
 function commas(n: number): string {
   const s = String(Math.round(n));
@@ -282,7 +285,7 @@ function renderDashboardLines(
   // Runs summary
   lines.push(
     truncateToWidth(
-      `  ${th.fg("muted", "Runs:")} ${th.fg("text", String(st.results.length))}` +
+      `  ${th.fg("muted", "Runs:")} ${th.fg("text", String(cur.length))}` +
         `  ${th.fg("success", `${kept} kept`)}` +
         (discarded > 0 ? `  ${th.fg("warning", `${discarded} discarded`)}` : "") +
         (crashed > 0 ? `  ${th.fg("error", `${crashed} crashed`)}` : "") +
@@ -474,6 +477,93 @@ function renderDashboardLines(
   }
 
   return lines;
+}
+
+/** Experiment state summary appended to compaction context */
+function generateExperimentSummary(st: ExperimentState): string {
+  const cur = currentResults(st.results, st.currentSegment);
+  const kept = cur.filter((r) => r.status === "keep");
+  const discarded = cur.filter((r) => r.status === "discard");
+  const crashed = cur.filter((r) => r.status === "crash");
+  const checksFailed = cur.filter((r) => r.status === "checks_failed");
+
+  const baseline = st.bestMetric;
+
+  // Find best result in current segment
+  let bestPrimary: number | null = null;
+  let bestRunNum = 0;
+  for (let i = st.results.length - 1; i >= 0; i--) {
+    const r = st.results[i];
+    if (r.segment !== st.currentSegment) continue;
+    if (r.status === "keep" && r.metric > 0) {
+      if (bestPrimary === null || isBetter(r.metric, bestPrimary, st.bestDirection)) {
+        bestPrimary = r.metric;
+        bestRunNum = i + 1;
+      }
+    }
+  }
+
+  const lines: string[] = [];
+
+  // Session info
+  if (st.name) {
+    lines.push(`**Session:** ${st.name}`);
+  }
+  lines.push(`**Primary Metric:** ${st.metricName} (${st.bestDirection} is better)`);
+
+  // Stats
+  lines.push(
+    `**Runs:** ${cur.length} total, ${kept.length} kept, ${discarded.length} discarded` +
+      (crashed.length > 0 ? `, ${crashed.length} crashed` : "") +
+      (checksFailed.length > 0 ? `, ${checksFailed.length} checks failed` : "")
+  );
+
+  // Baseline and progress
+  if (baseline !== null) {
+    lines.push(`**Baseline:** ${formatNum(baseline, st.metricUnit)}`);
+  }
+  // Best with delta
+  if (bestPrimary !== null && baseline !== null && baseline !== 0 && bestPrimary !== baseline) {
+    const delta = ((bestPrimary - baseline) / baseline) * 100;
+    const sign = delta > 0 ? "+" : "";
+    lines.push(
+      `**Best:** ${formatNum(bestPrimary, st.metricUnit)} (${sign}${delta.toFixed(1)}% from baseline, run #${bestRunNum})`
+    );
+  } else if (bestPrimary !== null) {
+    lines.push(`**Best:** ${formatNum(bestPrimary, st.metricUnit)} (run #${bestRunNum})`);
+  }
+
+  // Secondary metrics
+  if (st.secondaryMetrics.length > 0) {
+    const secondaryNames = st.secondaryMetrics.map((m) => m.name).join(", ");
+    lines.push(`**Secondary Metrics:** ${secondaryNames}`);
+  }
+
+  // Recent experiments (last 5)
+  const recentCount = Math.min(5, cur.length);
+  if (recentCount > 0) {
+    lines.push("");
+    lines.push("**Recent Experiments:**");
+    for (let i = cur.length - recentCount; i < cur.length; i++) {
+      const r = cur[i];
+      const globalIdx = st.results.indexOf(r) + 1;
+      const icon =
+        r.status === "keep"
+          ? "✓"
+          : r.status === "crash"
+            ? "✗"
+            : r.status === "checks_failed"
+              ? "⚠"
+              : "–";
+      lines.push(`- #${globalIdx} ${icon} ${r.status}: ${r.description} (${formatNum(r.metric, st.metricUnit)})`);
+    }
+  }
+
+  // Key files
+  lines.push("");
+  lines.push("**Key Files:** autoresearch.md (rules), autoresearch.sh (benchmark), autoresearch.jsonl (results log)");
+
+  return lines.join("\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -735,6 +825,36 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
   pi.on("session_switch", async (_e, ctx) => reconstructState(ctx));
   pi.on("session_fork", async (_e, ctx) => reconstructState(ctx));
   pi.on("session_tree", async (_e, ctx) => reconstructState(ctx));
+
+  // Preserve experiment context during compaction
+  pi.on("session_before_compact", async (event, ctx) => {
+    if (!autoresearchMode || state.results.length === 0) return;
+
+    const { preparation, signal } = event;
+    const model = ctx.model;
+    if (!model) return;
+    const apiKey = await ctx.modelRegistry.getApiKey(model);
+    if (!apiKey) return;
+
+    try {
+      const result = await compact(preparation, model, apiKey, event.customInstructions, signal);
+
+      // Strip stale experiment context preserved from previous compaction
+      let summary = result.summary;
+      const match = EXPERIMENT_CONTEXT_REGEX.exec(summary);
+      if (match) {
+        summary = summary.substring(0, match.index).trimEnd();
+      }
+
+      result.summary = summary + `\n\n${EXPERIMENT_CONTEXT_MARKER}\n${generateExperimentSummary(state)}`;
+      return { compaction: result };
+    } catch (error) {
+      if (!signal.aborted) {
+        ctx.ui.notify(`Experiment-aware compaction failed: ${error}`, "warning");
+      }
+      return;
+    }
+  });
 
   // Reset per-session experiment counter when agent starts
   pi.on("agent_start", async () => {
